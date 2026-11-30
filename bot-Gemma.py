@@ -1,5 +1,7 @@
 import telebot
 from openai import OpenAI
+from google import genai
+from google.genai import types
 from pypdf import PdfReader
 import os
 import io
@@ -15,22 +17,30 @@ app = Flask(__name__)
 
 @app.route('/')
 def home():
-    return "نولان يعمل الآن عبر OpenRouter بكامل ميزاته 24/7!"
+    return "نولان يعمل بالنظام الهجين (OpenRouter + Gemini) 24/7!"
 
 # 2. جلب المفاتيح من بيئة الاستضافة
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
-# 3. إعداد اتصال OpenRouter و Telegram
-client = OpenAI(
-    base_url="https://openrouter.ai/api/v1",
-    api_key=OPENROUTER_API_KEY,
-    timeout=60.0,
-    default_headers={
-        "HTTP-Referer": "https://render.com",
-        "X-Title": "Nolan Telegram Bot"
-    }
-)
+# 3. تهيئة الاتصالات (OpenRouter + Gemini + Telegram)
+openrouter_client = None
+if OPENROUTER_API_KEY:
+    openrouter_client = OpenAI(
+        base_url="https://openrouter.ai/api/v1",
+        api_key=OPENROUTER_API_KEY,
+        timeout=60.0,
+        default_headers={
+            "HTTP-Referer": "https://render.com",
+            "X-Title": "Nolan Telegram Bot"
+        }
+    )
+
+gemini_client = None
+if GEMINI_API_KEY:
+    gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 
 BOT_ID = None
@@ -56,13 +66,17 @@ def should_reply(message):
     return False
 
 # --------------------------------------------------------
-# إعدادات النماذج (جميعها مجانية لضمان عدم سحب أي رصيد)
-# يمكنك التبديل بين النموذج الأساسي والبديل الأول متى شئت
+# إعدادات النماذج (OpenRouter أولاً -> ثم Gemini تلقائياً)
 # --------------------------------------------------------
-PRIMARY_MODEL = "nvidia/nemotron-3.5-super-vl:free"
-FALLBACK_MODELS = [
+OPENROUTER_PRIMARY_MODEL = "nvidia/nemotron-3.5-super-vl:free"
+OPENROUTER_FALLBACK_MODELS = [
     "google/gemma-4-31b-it:free",
     "openrouter/free"
+]
+
+GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash"
 ]
 
 # شخصية البوت
@@ -73,7 +87,7 @@ MY_SYSTEM_PROMPT = """
 وأجب باللهجة العراقية, واستخدم الايموجيات في الردود عند الحاجة, ولا تجب بالتفصيل الا عندما يطلب منك ذالك
 """
 
-# قاموس لحفظ سجل المحادثة لكل مستخدم (نحتفظ بآخر 20 رسالة لتوفير التوكنات والذاكرة)
+# ذاكرة موحدة لكل مستخدم (تعمل مع OpenRouter و Gemini معاً)
 user_chats = {}
 MAX_HISTORY_MESSAGES = 20
 
@@ -98,36 +112,110 @@ def clean_reply_text(text):
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
     return cleaned.strip()
 
-def send_to_openrouter(user_id, user_content, history_text=None):
-    """إرسال الرسالة إلى OpenRouter مع نظام البديل التلقائي وحفظ الذاكرة"""
-    history = user_chats.setdefault(user_id, [])
+def ask_openrouter(history, openrouter_content):
+    """محاولة الرد عبر OpenRouter"""
+    if not openrouter_client:
+        raise RuntimeError("مفتاح OPENROUTER_API_KEY غير مضاف.")
 
     messages = [{"role": "system", "content": build_system_prompt()}]
     messages.extend(history[-MAX_HISTORY_MESSAGES:])
-    messages.append({"role": "user", "content": user_content})
+    messages.append({"role": "user", "content": openrouter_content})
 
-    response = None
-    try:
-        # المحاولة الأساسية مع سلسلة البدائل التلقائية داخل OpenRouter
-        response = client.chat.completions.create(
-            model=PRIMARY_MODEL,
-            messages=messages,
-            extra_body={"models": FALLBACK_MODELS}
-        )
-    except Exception:
-        # محاولة طوارئ مباشرة عبر الموجه المجاني في حال فشل السلسلة الأولى
-        response = client.chat.completions.create(
-            model="openrouter/free",
-            messages=messages
-        )
+    response = openrouter_client.chat.completions.create(
+        model=OPENROUTER_PRIMARY_MODEL,
+        messages=messages,
+        extra_body={"models": OPENROUTER_FALLBACK_MODELS}
+    )
 
-    reply_text = ""
     if response and response.choices and response.choices[0].message:
-        reply_text = clean_reply_text(response.choices[0].message.content)
+        return clean_reply_text(response.choices[0].message.content)
+    return ""
 
+def ask_gemini(history, prompt_text, raw_bytes=None, mime_type=None):
+    """محاولة الرد عبر Google Gemini كبديل تلقائي مع الحفاظ على الذاكرة"""
+    if not gemini_client:
+        raise RuntimeError("مفتاح GEMINI_API_KEY غير مضاف.")
+
+    gemini_contents = []
+    for msg in history[-MAX_HISTORY_MESSAGES:]:
+        role = "model" if msg["role"] == "assistant" else "user"
+        gemini_contents.append(
+            types.Content(
+                role=role,
+                parts=[types.Part.from_text(text=msg["content"])]
+            )
+        )
+
+    current_parts = []
+    if raw_bytes and mime_type:
+        current_parts.append(types.Part.from_bytes(data=raw_bytes, mime_type=mime_type))
+    current_parts.append(types.Part.from_text(text=prompt_text))
+
+    gemini_contents.append(types.Content(role="user", parts=current_parts))
+
+    last_err = None
+    for model_name in GEMINI_MODELS:
+        try:
+            response = gemini_client.models.generate_content(
+                model=model_name,
+                contents=gemini_contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=build_system_prompt()
+                )
+            )
+            if response and response.text:
+                return clean_reply_text(response.text)
+        except Exception as e:
+            last_err = e
+            print(f"فشل نموذج Gemini ({model_name}): {e}")
+            continue
+
+    raise last_err if last_err else RuntimeError("تعذر الحصول على رد من Gemini.")
+
+def send_hybrid(user_id, openrouter_content, gemini_prompt, history_text=None, raw_bytes=None, mime_type=None, prefer_gemini=False):
+    """
+    النظام الهجين:
+    1. يجرب OpenRouter أولاً (ما لم يكن الملف PDF ممسوحاً ضوئياً يحتاج Gemini مباشرة).
+    2. إذا انتهت حدود OpenRouter أو حدث خطأ، يتحول تلقائياً إلى Gemini 3.5 Flash Lite.
+    """
+    history = user_chats.setdefault(user_id, [])
+    reply_text = ""
+    openrouter_error = None
+
+    # المرحلة 1: OpenRouter
+    if not prefer_gemini and openrouter_client:
+        try:
+            reply_text = ask_openrouter(history, openrouter_content)
+        except Exception as e:
+            openrouter_error = e
+            print(f"تعذر OpenRouter، جاري التحويل التلقائي إلى Gemini: {e}")
+
+    # المرحلة 2: التحويل التلقائي إلى Gemini إذا فشل OpenRouter أو أعاد رداً فارغاً
+    if not reply_text:
+        if gemini_client:
+            try:
+                reply_text = ask_gemini(
+                    history,
+                    gemini_prompt,
+                    raw_bytes=raw_bytes,
+                    mime_type=mime_type
+                )
+            except Exception as gemini_error:
+                if openrouter_error:
+                    raise RuntimeError(
+                        f"انتهت حدود OpenRouter وفشل Gemini أيضاً:\n"
+                        f"- OpenRouter: {openrouter_error}\n"
+                        f"- Gemini: {gemini_error}"
+                    )
+                raise gemini_error
+        else:
+            if openrouter_error:
+                raise openrouter_error
+            raise RuntimeError("لم يتم إعداد أي مفتاح API (OpenRouter أو Gemini).")
+
+    # حفظ الرسالة والرد في الذاكرة الموحدة
     if reply_text:
-        # حفظ نسخة نصية خفيفة في الذاكرة لتجنب إعادة إرسال بيانات الصور الثقيلة كل مرة
-        saved_user_msg = history_text if history_text is not None else user_content
+        saved_user_msg = history_text if history_text is not None else gemini_prompt
         history.append({"role": "user", "content": saved_user_msg})
         history.append({"role": "assistant", "content": reply_text})
         user_chats[user_id] = history[-MAX_HISTORY_MESSAGES:]
@@ -170,7 +258,7 @@ def handle_nolan_command(message):
         else:
             prompt = "شخص ما ناداك باسمك فقط الآن، رد عليه برد عشوائي قصير وعفوي حسب شخصيتك واسأله شلون تكدر تساعده."
 
-        reply_text = send_to_openrouter(user_id, prompt)
+        reply_text = send_hybrid(user_id, prompt, prompt)
 
         if reply_text:
             send_long_reply(message, reply_text)
@@ -196,7 +284,7 @@ def handle_message(message):
         bot.send_chat_action(message.chat.id, 'typing')
         user_id = message.from_user.id
 
-        reply_text = send_to_openrouter(user_id, message.text)
+        reply_text = send_hybrid(user_id, message.text, message.text)
 
         if reply_text:
             send_long_reply(message, reply_text)
@@ -228,7 +316,7 @@ def handle_photo(message):
 
         prompt = message.caption if message.caption else "شنو موجود بهذه الصورة؟ اشرحلي باختصار."
 
-        user_content = [
+        openrouter_content = [
             {"type": "text", "text": prompt},
             {
                 "type": "image_url",
@@ -236,10 +324,13 @@ def handle_photo(message):
             }
         ]
 
-        reply_text = send_to_openrouter(
+        reply_text = send_hybrid(
             user_id,
-            user_content,
-            history_text=f"[أرسل المستخدم صورة] {prompt}"
+            openrouter_content=openrouter_content,
+            gemini_prompt=prompt,
+            history_text=f"[أرسل المستخدم صورة] {prompt}",
+            raw_bytes=downloaded_file,
+            mime_type="image/jpeg"
         )
 
         if reply_text:
@@ -279,20 +370,23 @@ def handle_document(message):
         file_name = doc.file_name or "ملف"
         prompt = message.caption if message.caption else f"اقرأ هذا الملف ({file_name}) ولخصلي محتواه باختصار."
 
-        # حالة 1: إذا كان الملف صورة مرسلة كمستند
+        # حالة 1: صورة مرسلة كملف
         if mime_type.startswith("image/"):
             b64_image = base64.b64encode(downloaded_file).decode("utf-8")
-            user_content = [
+            openrouter_content = [
                 {"type": "text", "text": prompt},
                 {
                     "type": "image_url",
                     "image_url": {"url": f"data:{mime_type};base64,{b64_image}"}
                 }
             ]
-            reply_text = send_to_openrouter(
+            reply_text = send_hybrid(
                 user_id,
-                user_content,
-                history_text=f"[أرسل المستخدم صورة ({file_name})] {prompt}"
+                openrouter_content=openrouter_content,
+                gemini_prompt=prompt,
+                history_text=f"[أرسل المستخدم صورة ({file_name})] {prompt}",
+                raw_bytes=downloaded_file,
+                mime_type=mime_type
             )
 
         # حالة 2: ملف PDF
@@ -301,15 +395,33 @@ def handle_document(message):
             extracted_pages = [page.extract_text() or "" for page in reader.pages]
             extracted_text = "\n".join(extracted_pages).strip()
 
-            if not extracted_text:
-                bot.reply_to(message, "هذا الـ PDF عبارة عن صور ممسوحة ضوئياً (بدون نص قابل للقراءة)، جرب تاخذله لقطات شاشة وترسلها كصور 📸")
+            if extracted_text:
+                truncated_text = extracted_text[:25000]
+                full_prompt = f"{prompt}\n\n--- محتوى الملف ({file_name}) ---\n{truncated_text}"
+                reply_text = send_hybrid(
+                    user_id,
+                    openrouter_content=full_prompt,
+                    gemini_prompt=prompt,
+                    history_text=f"[أرسل المستخدم ملف PDF ({file_name})] {prompt}",
+                    raw_bytes=downloaded_file,
+                    mime_type="application/pdf"
+                )
+            elif gemini_client:
+                # إذا كان PDF عبارة عن صور ممسوحة ضوئياً، نرسله مباشرة لـ Gemini لأنه يقرأه أصلاً
+                reply_text = send_hybrid(
+                    user_id,
+                    openrouter_content=prompt,
+                    gemini_prompt=prompt,
+                    history_text=f"[أرسل المستخدم ملف PDF ممسوح ضوئياً ({file_name})] {prompt}",
+                    raw_bytes=downloaded_file,
+                    mime_type="application/pdf",
+                    prefer_gemini=True
+                )
+            else:
+                bot.reply_to(message, "هذا الـ PDF عبارة عن صور ممسوحة ضوئياً، جرب تاخذله لقطات شاشة وترسلها كصور 📸")
                 return
 
-            truncated_text = extracted_text[:25000]
-            full_prompt = f"{prompt}\n\n--- محتوى الملف ({file_name}) ---\n{truncated_text}"
-            reply_text = send_to_openrouter(user_id, full_prompt)
-
-        # حالة 3: الملفات النصية والأكواد (TXT, PY, CSV, JSON, MD...)
+        # حالة 3: الملفات النصية والأكواد
         else:
             text_content = downloaded_file.decode("utf-8", errors="replace").strip()
             if not text_content:
@@ -318,7 +430,12 @@ def handle_document(message):
 
             truncated_text = text_content[:25000]
             full_prompt = f"{prompt}\n\n--- محتوى الملف ({file_name}) ---\n{truncated_text}"
-            reply_text = send_to_openrouter(user_id, full_prompt)
+            reply_text = send_hybrid(
+                user_id,
+                openrouter_content=full_prompt,
+                gemini_prompt=full_prompt,
+                history_text=f"[أرسل المستخدم ملف ({file_name})] {prompt}"
+            )
 
         if reply_text:
             send_long_reply(message, reply_text)
