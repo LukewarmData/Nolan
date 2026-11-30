@@ -3,7 +3,6 @@ from openai import OpenAI
 from google import genai
 from google.genai import types
 from pypdf import PdfReader
-from ddgs import DDGS
 import os
 import io
 import re
@@ -18,7 +17,7 @@ app = Flask(__name__)
 
 @app.route('/')
 def home():
-    return "نولان يعمل بالنظام الهجين (OpenRouter + Gemini) مع البحث التلقائي 24/7!"
+    return "نولان يعمل بالنظام الهجين (OpenRouter + Gemini) 24/7!"
 
 # 2. جلب المفاتيح من بيئة الاستضافة
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -83,7 +82,7 @@ GEMINI_MODELS = [
 # شخصية البوت
 MY_SYSTEM_PROMPT = """
 أنت بوت ذكاء اصطناعي واسمك "نولان". 
-تمت برمجتك بواسطة المبرمج ( محمد عدنان عبد الأمام ).
+تمت برمجتك بواسطة المبرمج ( حسين عدنان عبد الأمام ).
 إذا سألك من صنعك، أخبره باسم مبرمجك . 
 وأجب باللهجة العراقية, واستخدم الايموجيات في الردود عند الحاجة, ولا تجب بالتفصيل الا عندما يطلب منك ذالك
 """
@@ -92,37 +91,19 @@ MY_SYSTEM_PROMPT = """
 user_chats = {}
 MAX_HISTORY_MESSAGES = 20
 
-# نمط اكتشاف طلب البحث التلقائي من أي موديل
-SEARCH_TAG_PATTERN = re.compile(r"\[SEARCH:\s*(.+?)\]", flags=re.IGNORECASE)
-
 def get_baghdad_time():
     """جلب التاريخ والوقت الحالي بدقة بتوقيت بغداد (UTC+3)"""
     baghdad_tz = timezone(timedelta(hours=3))
     now = datetime.now(baghdad_tz)
     return now.strftime("%Y-%m-%d | %I:%M %p")
 
-def build_system_prompt(allow_search=True):
-    """دمج شخصية البوت مع التاريخ الحي وصلاحية البحث التلقائي"""
-    base = (
+def build_system_prompt():
+    """دمج شخصية البوت مع التاريخ والوقت الحي"""
+    return (
         f"{MY_SYSTEM_PROMPT}\n\n"
         f"معلومة زمنية دقيقة ومحدثة: التاريخ والوقت الحالي الآن في بغداد (العراق) هو: {get_baghdad_time()}.\n"
         f"اعتمد دائماً على هذا التاريخ كالوقت الحقيقي الحالي."
     )
-    if allow_search:
-        base += (
-            "\n\nلديك صلاحية البحث المباشر في الإنترنت مجاناً.\n"
-            "إذا احتاج سؤال المستخدم إلى معلومات حديثة أو حية (مثل أخبار اليوم، أسعار الصرف أو المنتجات، "
-            "الطقس، نتائج المباريات، إصدارات حديثة، أو أي معلومة غير متأكد منها)، لا تخمّن أبداً! "
-            "فقط أجب بهذا السطر وحده بدون أي كلام إضافي:\n"
-            "[SEARCH: عبارة البحث المناسبة]\n"
-            "وسيقوم النظام بجلب النتائج الحية لك فوراً. أما الدردشة العادية أو البرمجة أو المعلومات الثابتة فأجب عليها مباشرة بدون استخدام الوسم."
-        )
-    else:
-        base += (
-            "\n\nأجب المستخدم مباشرة بأسلوبك المعتاد بناءً على المعلومات ونتائج البحث المتوفرة لديك، "
-            "ولا تكتب وسم [SEARCH: ...] نهائياً في ردك."
-        )
-    return base
 
 def clean_reply_text(text):
     """تنظيف الرد من أي وسوم تفكير داخلية مثل <think>...</think> إن وُجدت"""
@@ -131,42 +112,12 @@ def clean_reply_text(text):
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
     return cleaned.strip()
 
-def search_web(query, max_results=5):
-    """البحث المجاني في الإنترنت عبر مكتبة ddgs (نصوص ثم أخبار كبديل)"""
-    results = []
-    try:
-        with DDGS(timeout=10) as ddgs:
-            results = list(ddgs.text(query, max_results=max_results) or [])
-            if not results:
-                results = list(ddgs.news(query, max_results=max_results) or [])
-    except Exception as e:
-        print(f"فشل البحث في الإنترنت عن ({query}): {e}")
-        return ""
-
-    if not results:
-        return ""
-
-    formatted = []
-    for idx, item in enumerate(results, 1):
-        title = (item.get("title") or "").strip()
-        body = (item.get("body") or "").strip()
-        link = (item.get("href") or item.get("url") or "").strip()
-        formatted.append(f"{idx}. {title}\n{body}\nالمصدر: {link}")
-
-    return "\n\n".join(formatted)
-
-def append_text_to_openrouter_content(content, extra_text):
-    """إرفاق نتائج البحث سواء كان الطلب نصاً فقط أو نصاً مع صورة"""
-    if isinstance(content, list):
-        return content + [{"type": "text", "text": extra_text}]
-    return f"{content}\n\n{extra_text}"
-
-def ask_openrouter(history, openrouter_content, allow_search=True):
+def ask_openrouter(history, openrouter_content):
     """محاولة الرد عبر OpenRouter"""
     if not openrouter_client:
         raise RuntimeError("مفتاح OPENROUTER_API_KEY غير مضاف.")
 
-    messages = [{"role": "system", "content": build_system_prompt(allow_search=allow_search)}]
+    messages = [{"role": "system", "content": build_system_prompt()}]
     messages.extend(history[-MAX_HISTORY_MESSAGES:])
     messages.append({"role": "user", "content": openrouter_content})
 
@@ -180,7 +131,7 @@ def ask_openrouter(history, openrouter_content, allow_search=True):
         return clean_reply_text(response.choices[0].message.content)
     return ""
 
-def ask_gemini(history, prompt_text, raw_bytes=None, mime_type=None, allow_search=True):
+def ask_gemini(history, prompt_text, raw_bytes=None, mime_type=None):
     """محاولة الرد عبر Google Gemini كبديل تلقائي مع الحفاظ على الذاكرة"""
     if not gemini_client:
         raise RuntimeError("مفتاح GEMINI_API_KEY غير مضاف.")
@@ -209,7 +160,7 @@ def ask_gemini(history, prompt_text, raw_bytes=None, mime_type=None, allow_searc
                 model=model_name,
                 contents=gemini_contents,
                 config=types.GenerateContentConfig(
-                    system_instruction=build_system_prompt(allow_search=allow_search)
+                    system_instruction=build_system_prompt()
                 )
             )
             if response and response.text:
@@ -221,18 +172,25 @@ def ask_gemini(history, prompt_text, raw_bytes=None, mime_type=None, allow_searc
 
     raise last_err if last_err else RuntimeError("تعذر الحصول على رد من Gemini.")
 
-def call_hybrid_models(history, openrouter_content, gemini_prompt, raw_bytes=None, mime_type=None, prefer_gemini=False, allow_search=True):
-    """استدعاء OpenRouter أولاً ثم التحويل التلقائي لـ Gemini عند الحاجة"""
+def send_hybrid(user_id, openrouter_content, gemini_prompt, history_text=None, raw_bytes=None, mime_type=None, prefer_gemini=False):
+    """
+    النظام الهجين:
+    1. يجرب OpenRouter أولاً (ما لم يكن الملف PDF ممسوحاً ضوئياً يحتاج Gemini مباشرة).
+    2. إذا انتهت حدود OpenRouter أو حدث خطأ، يتحول تلقائياً إلى Gemini 3.5 Flash Lite.
+    """
+    history = user_chats.setdefault(user_id, [])
     reply_text = ""
     openrouter_error = None
 
+    # المرحلة 1: OpenRouter
     if not prefer_gemini and openrouter_client:
         try:
-            reply_text = ask_openrouter(history, openrouter_content, allow_search=allow_search)
+            reply_text = ask_openrouter(history, openrouter_content)
         except Exception as e:
             openrouter_error = e
             print(f"تعذر OpenRouter، جاري التحويل التلقائي إلى Gemini: {e}")
 
+    # المرحلة 2: التحويل التلقائي إلى Gemini إذا فشل OpenRouter أو أعاد رداً فارغاً
     if not reply_text:
         if gemini_client:
             try:
@@ -240,8 +198,7 @@ def call_hybrid_models(history, openrouter_content, gemini_prompt, raw_bytes=Non
                     history,
                     gemini_prompt,
                     raw_bytes=raw_bytes,
-                    mime_type=mime_type,
-                    allow_search=allow_search
+                    mime_type=mime_type
                 )
             except Exception as gemini_error:
                 if openrouter_error:
@@ -256,72 +213,7 @@ def call_hybrid_models(history, openrouter_content, gemini_prompt, raw_bytes=Non
                 raise openrouter_error
             raise RuntimeError("لم يتم إعداد أي مفتاح API (OpenRouter أو Gemini).")
 
-    return reply_text
-
-def send_hybrid(user_id, openrouter_content, gemini_prompt, history_text=None, raw_bytes=None, mime_type=None, prefer_gemini=False, allow_search=True, chat_id=None):
-    """
-    النظام الهجين مع البحث التلقائي:
-    1. يرسل الطلب للنموذج (OpenRouter ثم Gemini).
-    2. إذا طلب النموذج البحث عبر [SEARCH: ...]، يبحث تلقائياً عبر ddgs ويعيد النتائج للنموذج لتوليد الرد النهائي.
-    3. يحفظ السؤال والرد النهائي فقط في الذاكرة الموحدة.
-    """
-    history = user_chats.setdefault(user_id, [])
-
-    reply_text = call_hybrid_models(
-        history,
-        openrouter_content=openrouter_content,
-        gemini_prompt=gemini_prompt,
-        raw_bytes=raw_bytes,
-        mime_type=mime_type,
-        prefer_gemini=prefer_gemini,
-        allow_search=allow_search
-    )
-
-    # التحقق مما إذا قرر النموذج البحث في الإنترنت
-    if allow_search and reply_text:
-        match = SEARCH_TAG_PATTERN.search(reply_text)
-        if match:
-            search_query = match.group(1).strip().strip('"\'«»')
-            print(f"بحث تلقائي بواسطة نولان: {search_query}")
-
-            if chat_id:
-                try:
-                    bot.send_chat_action(chat_id, 'typing')
-                except Exception:
-                    pass
-
-            web_results = search_web(search_query)
-
-            if web_results:
-                search_block = (
-                    f"--- نتائج البحث المباشر من الإنترنت عن ({search_query}) ---\n"
-                    f"{web_results}\n"
-                    f"---\n"
-                    f"اعتمد على هذه النتائج الحية للإجابة على سؤال المستخدم بدقة وبأسلوبك المعتاد."
-                )
-            else:
-                search_block = (
-                    f"--- ملاحظة من النظام ---\n"
-                    f"تعذر جلب نتائج حية من الإنترنت حالياً عن ({search_query}). "
-                    f"أجب بما تعرفه بصدق، ووضّح للمستخدم باختصار أن البحث لم يُرجع نتائج حالياً."
-                )
-
-            enriched_openrouter = append_text_to_openrouter_content(openrouter_content, search_block)
-            enriched_gemini = f"{gemini_prompt}\n\n{search_block}"
-
-            reply_text = call_hybrid_models(
-                history,
-                openrouter_content=enriched_openrouter,
-                gemini_prompt=enriched_gemini,
-                raw_bytes=raw_bytes,
-                mime_type=mime_type,
-                prefer_gemini=prefer_gemini,
-                allow_search=False
-            )
-            # تنظيف احتياطي في حال أعاد النموذج كتابة الوسم
-            reply_text = SEARCH_TAG_PATTERN.sub("", reply_text).strip()
-
-    # حفظ الرسالة والرد النهائي في الذاكرة الموحدة
+    # حفظ الرسالة والرد في الذاكرة الموحدة
     if reply_text:
         saved_user_msg = history_text if history_text is not None else gemini_prompt
         history.append({"role": "user", "content": saved_user_msg})
@@ -340,8 +232,8 @@ def send_welcome(message):
     bot.reply_to(
         message,
         "مرحباً! أنا نولان، جاهز لمساعدتك. 👋\n"
-        "يمكنك إرسال نصوص، صور، أو ملفات (مثل PDF وملفات نصية)، وأگدر أبحثلك بالإنترنت تلقائياً عند الحاجة! 🌐\n"
-        "(أرسل /search متبوعاً بسؤالك للبحث الفوري، أو /reset لمسح الذاكرة)"
+        "يمكنك إرسال نصوص، صور، أو ملفات (مثل PDF وملفات نصية) للنقاش حولها.\n"
+        "(أرسل /reset إذا أردت مسح الذاكرة والبدء بمحادثة جديدة)"
     )
 
 @bot.message_handler(commands=['reset'])
@@ -350,54 +242,6 @@ def reset_chat(message):
     if user_id in user_chats:
         del user_chats[user_id]
     bot.reply_to(message, "تم مسح ذاكرة محادثتنا بنجاح! نبدأ من جديد 🔄")
-
-# --------------------------------------------------------
-# أمر البحث الفوري المباشر /search (يوفر استهلاك الطلبات)
-# --------------------------------------------------------
-@bot.message_handler(commands=['search'])
-def handle_search_command(message):
-    try:
-        parts = message.text.split(maxsplit=1)
-        if len(parts) < 2 or not parts[1].strip():
-            bot.reply_to(message, "اكتب الشي اللي تريد أبحثلك عنه بعد الأمر، مثال:\n`/search سعر الدولار اليوم في العراق`", parse_mode="Markdown")
-            return
-
-        bot.send_chat_action(message.chat.id, 'typing')
-        user_id = message.from_user.id
-        query = parts[1].strip()
-
-        web_results = search_web(query)
-        if web_results:
-            full_prompt = (
-                f"سؤال المستخدم: {query}\n\n"
-                f"--- نتائج البحث المباشر من الإنترنت ---\n"
-                f"{web_results}\n"
-                f"---\n"
-                f"اعتمد على هذه النتائج الحية للإجابة بدقة وباختصار."
-            )
-        else:
-            full_prompt = f"سؤال المستخدم: {query}\n(ملاحظة: تعذر جلب نتائج من الإنترنت حالياً، أجب بما تعرفه بصدق)."
-
-        reply_text = send_hybrid(
-            user_id,
-            openrouter_content=full_prompt,
-            gemini_prompt=full_prompt,
-            history_text=query,
-            allow_search=False,
-            chat_id=message.chat.id
-        )
-
-        if reply_text:
-            send_long_reply(message, reply_text)
-        else:
-            bot.reply_to(message, "ما گدرت أجيب إجابة واضحة حالياً، جرب مرة ثانية.")
-
-    except Exception as e:
-        try:
-            error_message = f"تعذر البحث حالياً ⚠️\n\nالسبب:\n{str(e)[:1000]}"
-            bot.reply_to(message, error_message)
-        except Exception as send_err:
-            print(f"فشل إرسال رسالة الخطأ: {send_err}")
 
 # --------------------------------------------------------
 # أمر المناداة /nolan
@@ -411,18 +255,10 @@ def handle_nolan_command(message):
         parts = message.text.split(maxsplit=1)
         if len(parts) > 1 and parts[1].strip():
             prompt = parts[1].strip()
-            allow_search = True
         else:
             prompt = "شخص ما ناداك باسمك فقط الآن، رد عليه برد عشوائي قصير وعفوي حسب شخصيتك واسأله شلون تكدر تساعده."
-            allow_search = False
 
-        reply_text = send_hybrid(
-            user_id,
-            prompt,
-            prompt,
-            allow_search=allow_search,
-            chat_id=message.chat.id
-        )
+        reply_text = send_hybrid(user_id, prompt, prompt)
 
         if reply_text:
             send_long_reply(message, reply_text)
@@ -448,12 +284,7 @@ def handle_message(message):
         bot.send_chat_action(message.chat.id, 'typing')
         user_id = message.from_user.id
 
-        reply_text = send_hybrid(
-            user_id,
-            message.text,
-            message.text,
-            chat_id=message.chat.id
-        )
+        reply_text = send_hybrid(user_id, message.text, message.text)
 
         if reply_text:
             send_long_reply(message, reply_text)
@@ -499,8 +330,7 @@ def handle_photo(message):
             gemini_prompt=prompt,
             history_text=f"[أرسل المستخدم صورة] {prompt}",
             raw_bytes=downloaded_file,
-            mime_type="image/jpeg",
-            chat_id=message.chat.id
+            mime_type="image/jpeg"
         )
 
         if reply_text:
@@ -556,8 +386,7 @@ def handle_document(message):
                 gemini_prompt=prompt,
                 history_text=f"[أرسل المستخدم صورة ({file_name})] {prompt}",
                 raw_bytes=downloaded_file,
-                mime_type=mime_type,
-                chat_id=message.chat.id
+                mime_type=mime_type
             )
 
         # حالة 2: ملف PDF
@@ -575,11 +404,10 @@ def handle_document(message):
                     gemini_prompt=prompt,
                     history_text=f"[أرسل المستخدم ملف PDF ({file_name})] {prompt}",
                     raw_bytes=downloaded_file,
-                    mime_type="application/pdf",
-                    allow_search=False,
-                    chat_id=message.chat.id
+                    mime_type="application/pdf"
                 )
             elif gemini_client:
+                # إذا كان PDF عبارة عن صور ممسوحة ضوئياً، نرسله مباشرة لـ Gemini لأنه يقرأه أصلاً
                 reply_text = send_hybrid(
                     user_id,
                     openrouter_content=prompt,
@@ -587,9 +415,7 @@ def handle_document(message):
                     history_text=f"[أرسل المستخدم ملف PDF ممسوح ضوئياً ({file_name})] {prompt}",
                     raw_bytes=downloaded_file,
                     mime_type="application/pdf",
-                    prefer_gemini=True,
-                    allow_search=False,
-                    chat_id=message.chat.id
+                    prefer_gemini=True
                 )
             else:
                 bot.reply_to(message, "هذا الـ PDF عبارة عن صور ممسوحة ضوئياً، جرب تاخذله لقطات شاشة وترسلها كصور 📸")
@@ -608,9 +434,7 @@ def handle_document(message):
                 user_id,
                 openrouter_content=full_prompt,
                 gemini_prompt=full_prompt,
-                history_text=f"[أرسل المستخدم ملف ({file_name})] {prompt}",
-                allow_search=False,
-                chat_id=message.chat.id
+                history_text=f"[أرسل المستخدم ملف ({file_name})] {prompt}"
             )
 
         if reply_text:
